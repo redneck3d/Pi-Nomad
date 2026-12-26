@@ -25,7 +25,7 @@ Raspberry Pi OS 64-bit (Debian 13 "trixie") on both Pis. A Pi 4 with 4 GB or mor
 - **Comms tools:** every Morse character converts both ways; FRS/GMRS channels checked against the FCC table.
 - **Hotspot:** an iPhone joined and every app opened on `10.42.0.1`; the hotspot came back by itself after a restart (Pi 400).
 - **Moving to an SSD:** a Pi 5 moved from its SD card to an NVMe SSD with `tools/move-to-ssd.sh` and booted from it.
-- **Unit tests:** 73 backend tests, run on the Pi:
+- **Unit tests:** 85 backend tests. 73 have run on a Pi; the 12 added on 2026-12-26 have only run on a PC under Linux so far:
 
   ```bash
   cd command-center && python3 tests/test_backend.py
@@ -42,6 +42,7 @@ Eight minutes with all four processor cores flat out, 1.5 GB of memory held, a 2
 ## Not tested yet
 
 - A clean install from a blank card on a Pi 400 (it was tested as an upgrade).
+- **USB backup on Raspberry Pi OS Lite.** Backup was tested on the desktop version, which opens USB drives by itself. On Lite, the installer adds a small helper that does this; it hasn't been tried with a real drive yet.
 - A Raspberry Pi 4, or any Pi with less than 4 GB of memory.
 - Several people using the 53 GB Wikipedia for a long time, or a run of hours inside a closed case.
 - Mesh Radio with a GPS module, sending from the deck for long periods, and unplugging the radio mid-use.

@@ -136,6 +136,8 @@ The **Backup** page copies your notes and books to a USB drive plugged into the 
 
 Libraries and maps are not copied, because they can be downloaded again; every backup includes `installed-content.txt`, a list of them. Mesh Radio and Kolibri data are not included yet.
 
+Use a drive formatted as FAT32 or exFAT, which is how most USB sticks come. On Raspberry Pi OS Lite, which doesn't open USB drives by itself, the installer adds a small helper that does. If you installed Pi-NOMAD before December 26, 2026, run the installer again to get it.
+
 **To restore:** upload the `notes` and `books` folders back through the Files app, then press **Restart** on the dashboard.
 
 ## Starting and stopping apps
@@ -201,6 +203,10 @@ sudo docker compose logs --tail 50 kiwix
 (the names are `command-center`, `kiwix`, `flatnotes`, `cyberchef`, `files`, `kolibri`, `meshmonitor` and `mesh-bridge`).
 
 **A download stopped.** Downloads resume after short drops. If one fails, press download again: it carries on from where it stopped.
+
+**A book says "can't be opened".** The file is damaged, only half copied, or locked with a password. The other books aren't affected.
+
+**Backup doesn't show my USB drive.** Give it a few seconds, then try another port. If it still doesn't appear, format the drive as FAT32 or exFAT on a computer (this erases it) and try again.
 
 **Mesh Radio shows no radio.** Check the antenna and the USB cable (some cables carry power only). Unplug and plug the radio back in; it should be found within a minute.
 

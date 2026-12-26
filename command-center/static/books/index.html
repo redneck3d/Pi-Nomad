@@ -44,7 +44,7 @@ function draw() {
     const pic = b.cover ? `<img loading="lazy" decoding="async" alt="" src="/api/books/cover?file=${encodeURIComponent(b.file)}">` : esc(b.title);
     return `<a class="book" href="${esc(href)}"${b.type === "pdf" ? ' target="_blank" rel="noopener"' : ""}>
       <div class="cover${b.cover ? " pic" : ""}">${pic}</div>
-      <b>${esc(b.title)}</b><small>${b.author ? esc(b.author) + " · " : ""}<span class="tag">${b.type}</span> · ${fmt(b.size)}${b.broken ? ' · <span class="err">damaged</span>' : ""}</small></a>`;
+      <b>${esc(b.title)}</b><small>${b.author ? esc(b.author) + " · " : ""}<span class="tag">${b.type}</span> · ${fmt(b.size)}${b.broken ? ' · <span class="err">can\'t be opened</span>' : ""}</small></a>`;
   }).join("");
 }
 (async () => {

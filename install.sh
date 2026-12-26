@@ -69,6 +69,25 @@ systemctl daemon-reload
 systemctl enable --now pi-nomad-power.path
 touch "$POWER_DIR/helper-installed"
 
+echo "==> Installing the USB drive helper (lets the Backup page use a USB drive on a Pi without the desktop)"
+install -m 755 "$SRC_DIR/tools/usb-mount.sh" /usr/local/sbin/pi-nomad-usb
+cat > /etc/systemd/system/pi-nomad-usb@.service <<'UNIT'
+[Unit]
+Description=Pi-NOMAD: open USB drive %i for the Backup page
+BindsTo=dev-%i.device
+After=dev-%i.device local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pi-nomad-usb add %i
+ExecStop=/usr/local/sbin/pi-nomad-usb remove %i
+UNIT
+cat > /etc/udev/rules.d/99-pi-nomad-usb.rules <<'RULE'
+ACTION!="remove", SUBSYSTEM=="block", SUBSYSTEMS=="usb", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pi-nomad-usb@%k.service"
+RULE
+systemctl daemon-reload
+
 echo "==> Naming the mesh radio (any plugged-in Meshtastic USB radio becomes /dev/pi-nomad-radio)"
 # USB makers used by Meshtastic boards: Espressif (Heltec V3/V4, T-Beam S3), Silicon Labs CP210x,
 # WCH CH340/CH9102, Adafruit and Seeed (nRF52 boards such as RAK and T1000).
@@ -77,6 +96,7 @@ SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="303a|10c4|1a86|239a|2886", SYMLINK+="pi-no
 RULE
 udevadm control --reload
 udevadm trigger --subsystem-match=tty || true
+udevadm trigger --subsystem-match=block || true      # a USB drive that is already plugged in
 
 echo "==> Installing stack to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"

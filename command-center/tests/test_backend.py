@@ -290,6 +290,37 @@ class FlakyServer(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class MirrorServer(http.server.BaseHTTPRequestHandler):
+    """Answers like the real Kiwix mirrors did on 2026-12-26, including 416 with the exact size."""
+    data = fake_zim(300_000)
+    asked = []                                   # what was answered, in order
+
+    def log_message(self, *a): pass
+
+    def do_GET(self):
+        if self.path.endswith(".sha256"):
+            import hashlib
+            body = hashlib.sha256(self.data).hexdigest().encode() + b"  x.zim\n"
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+            return
+        if "gone" in self.path or "busy" in self.path:
+            code = 404 if "gone" in self.path else 503
+            MirrorServer.asked.append(code)
+            return self.send_error(code)
+        rng = self.headers.get("Range")
+        start = int(rng.split("=")[1].split("-")[0]) if rng else 0
+        code = 416 if rng and start >= len(self.data) else 206 if rng else 200
+        MirrorServer.asked.append(code)
+        self.send_response(code)
+        if code == 416:
+            self.send_header("Content-Range", f"bytes */{len(self.data)}")
+            self.send_header("Content-Length", "0"); self.end_headers()
+            return
+        self.send_header("Content-Length", str(len(self.data) - start)); self.end_headers()
+        self.wfile.write(self.data[start:])
+
+
 class EndlessServer(http.server.BaseHTTPRequestHandler):
     """Keeps streaming until the client hangs up, so a download is reliably mid-flight."""
     def log_message(self, *a): pass
@@ -356,6 +387,92 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(job.state, "done", job.message)
         zim.delete("nosum_2026-01.zim")
 
+    def _mirror(self, name, already=None, **meta):
+        """Download from MirrorServer, with `already` waiting in the .part file. Returns (job, answers, naps)."""
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MirrorServer)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        MirrorServer.asked = []
+        naps, part = [], os.path.join(zim.ZIM_DIR, name + ".part")
+        orig_safe, orig_sleep = zim._safe_filename, time.sleep
+        zim._safe_filename = lambda u: name
+        zim.time.sleep = lambda s: naps.append(s) if s >= 1 else orig_sleep(s)     # note the waits, don't wait
+        if already is not None:
+            with open(part, "wb") as f:
+                f.write(already)
+        try:
+            job = zim.start_download(f"http://127.0.0.1:{srv.server_port}/zim/{name}", {"title": name, **meta})
+            wait(job)
+        finally:
+            zim._safe_filename, zim.time.sleep = orig_safe, orig_sleep
+            srv.shutdown()
+        return job, MirrorServer.asked, naps
+
+    def _installed(self, name):
+        with open(os.path.join(zim.ZIM_DIR, name), "rb") as f:
+            return f.read()
+
+    def test_a_finished_part_file_is_checked_and_installed(self):
+        # The power went off after the last byte, before the file was checked and renamed. The catalog's
+        # size is rounded up to a whole KiB, so it must not be used to judge whether the file is whole.
+        size = (len(MirrorServer.data) // 1024 + 1) * 1024
+        job, answers, naps = self._mirror("whole_2026-01.zim", MirrorServer.data, size=size)
+        self.assertEqual((job.state, answers, naps), ("done", [416], []), job.message)
+        self.assertEqual(self._installed("whole_2026-01.zim"), MirrorServer.data)
+        self.assertFalse(os.path.exists(os.path.join(zim.ZIM_DIR, "whole_2026-01.zim.part")))
+        zim.delete("whole_2026-01.zim")
+
+    def test_a_part_file_that_is_too_long_is_started_again(self):
+        job, answers, _ = self._mirror("long_2026-01.zim", MirrorServer.data + b"extra")
+        self.assertEqual((job.state, answers), ("done", [416, 200]), job.message)
+        self.assertEqual(self._installed("long_2026-01.zim"), MirrorServer.data)
+        zim.delete("long_2026-01.zim")
+
+    def test_a_damaged_finished_part_file_is_thrown_away(self):
+        job, _, _ = self._mirror("rotten_2026-01.zim", b"x" * len(MirrorServer.data))
+        self.assertEqual(job.state, "error")
+        self.assertIn("checksum", job.message)
+        self.assertEqual([n for n in os.listdir(zim.ZIM_DIR) if n.startswith("rotten")], [])
+
+    def test_only_the_missing_part_needs_free_space(self):
+        import collections
+        usage, orig = collections.namedtuple("usage", "total used free"), zim.shutil.disk_usage
+        have, size = MirrorServer.data[:250_000], len(MirrorServer.data)
+        try:
+            zim.shutil.disk_usage = lambda p: usage(1 << 40, 0, zim.MIN_FREE + size - len(have))      # just enough
+            job, answers, _ = self._mirror("nearly_2026-01.zim", have, size=size)
+            self.assertEqual((job.state, answers), ("done", [206]), job.message)
+            self.assertEqual(self._installed("nearly_2026-01.zim"), MirrorServer.data)
+            zim.delete("nearly_2026-01.zim")
+            zim.shutil.disk_usage = lambda p: usage(1 << 40, 0, zim.MIN_FREE + size - len(have) - 1)  # one byte short
+            job, answers, _ = self._mirror("nearly_2026-01.zim", have, size=size)
+            self.assertEqual((job.state, answers), ("error", []))
+            self.assertIn("Not enough free space", job.message)
+        finally:
+            zim.shutil.disk_usage = orig
+        os.remove(os.path.join(zim.ZIM_DIR, "nearly_2026-01.zim.part"))       # kept, so it can carry on later
+
+    def test_a_missing_file_is_not_retried_but_a_busy_server_is(self):
+        job, answers, naps = self._mirror("gone_2026-01.zim")
+        self.assertEqual((job.state, answers, naps), ("error", [404], []))
+        self.assertIn("no longer has this file", job.message)
+        job, answers, naps = self._mirror("busy_2026-01.zim")
+        self.assertEqual((job.state, answers, naps), ("error", [503] * 7, [2, 4, 8, 16, 30, 30]))
+
+    def test_a_full_or_failing_drive_is_not_retried(self):
+        import errno
+        for code, words in ((errno.ENOSPC, "The drive is full"), (errno.EROFS, "cannot be written to")):
+            def refuse(path, mode="r", *a, **k):
+                if str(path).endswith(".part") and mode in ("ab", "wb"):
+                    raise OSError(code, os.strerror(code))
+                return open(path, mode, *a, **k)
+            zim.open = refuse                    # hides the built-in open inside zim.py only
+            try:
+                job, answers, naps = self._mirror("drive_2026-01.zim")
+            finally:
+                del zim.open
+            self.assertEqual((job.state, len(answers), naps), ("error", 1, []))
+            self.assertIn(words, job.message)
+
     def test_cancel_removes_partial_file(self):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EndlessServer)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -412,6 +529,30 @@ class DownloadTests(unittest.TestCase):
         started.set()
         wait(blocker); wait(waiting)
         self.assertEqual(waiting.state, "cancelled")
+
+
+class JobListTests(unittest.TestCase):
+    def test_every_unfinished_job_is_listed_however_many_there_are(self):
+        go = threading.Event()
+        made = [jobs.start("backup", "job 0", lambda j: go.wait(10))]
+        time.sleep(0.1)
+        for i in range(1, 30):
+            made.append(jobs.start("backup", f"job {i}", lambda j: None))
+            time.sleep(0.002)
+        names = [j.title for j in made]
+        try:
+            listed = [j for j in jobs.snapshot() if j["title"] in names]
+            self.assertEqual([j["title"] for j in listed], names)            # the running one first, then in order
+            self.assertEqual([j["state"] for j in listed], ["running"] + ["queued"] * 29)
+            self.assertEqual([t for t in power.busy() if t in names], names)  # the shutdown warning sees them all
+        finally:
+            go.set()
+        for j in made:
+            wait(j)
+        after = jobs.snapshot()
+        self.assertEqual(len(after), 20)                                     # finished ones are still trimmed
+        self.assertEqual(after[0]["title"], "job 29")
+        self.assertEqual(power.busy(), [])
 
 
 class MapsTests(unittest.TestCase):
@@ -825,6 +966,43 @@ class BooksTests(unittest.TestCase):
         finally:
             books.MAX_MEMBER = orig
 
+    def test_one_odd_book_does_not_hide_the_others(self):
+        def flip(path, central, local, value):   # change one header field of every file in the zip
+            with open(path, "rb") as f:
+                raw = bytearray(f.read())
+            for mark, offset in ((b"PK\x01\x02", central), (b"PK\x03\x04", local)):
+                at = raw.find(mark)
+                while at != -1:
+                    raw[at + offset] = value
+                    at = raw.find(mark, at + 4)
+            with open(path, "wb") as f:
+                f.write(raw)
+        odd = {n: os.path.join(books.BOOKS_DIR, n + ".epub") for n in ("locked", "packed", "cut", "nowhere")}
+        before = {b["file"] for b in books.list_books()}
+        self.assertTrue(before)
+        try:
+            for n in ("locked", "packed", "cut"):
+                make_epub3(odd[n])
+            flip(odd["locked"], 8, 6, 1)         # "encrypted"
+            flip(odd["packed"], 10, 8, 97)       # a compression method Python does not know
+            os.truncate(odd["cut"], 300)
+            os.symlink("/nowhere/at/all.epub", odd["nowhere"])
+            shelf = {b["file"]: b for b in books.list_books()}
+            self.assertEqual(set(shelf), before | {"locked.epub", "packed.epub", "cut.epub"})
+            self.assertTrue(all(shelf[n + ".epub"]["broken"] for n in ("locked", "packed", "cut")))
+            self.assertTrue(search.shelf("water"))                           # search still works too
+            for n, words in (("locked", "password"), ("packed", "cannot open"), ("cut", "damaged")):
+                with self.assertRaisesRegex(ValueError, words):
+                    books.epub_info(n + ".epub")
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    books.epub_member(n + ".epub", "OEBPS/nav.xhtml")
+                with self.assertRaises(FileNotFoundError):                   # no cover, rather than a crash
+                    books.cover(n + ".epub")
+        finally:
+            for path in odd.values():
+                if os.path.lexists(path):
+                    os.remove(path)
+
     def test_chapters_served_safely(self):
         r = self.get("/books-read/water.epub/OEBPS/text/ch%201.xhtml")
         self.assertEqual(r.headers["Content-Type"], "application/xhtml+xml")
@@ -1173,6 +1351,73 @@ class BackupTests(unittest.TestCase):
         self.assertIsNone(z.testzip())
         self.assertEqual([d["name"] for d in info["drives"]], ["MY STICK", "LOCKED"])
         self.assertEqual(info["sizes"]["books"]["files"], 1)
+
+
+USB_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "usb-mount.sh")
+
+
+@unittest.skipUnless(os.path.exists(USB_HELPER), "needs the whole project folder, not just command-center")
+class UsbHelperTests(unittest.TestCase):
+    """tools/usb-mount.sh with stand-ins for the system commands, so nothing is really mounted."""
+    TOOLS = {
+        "systemctl": 'case "$1" in get-default) echo "$TARGET" ;; cat) [ "$DESKTOP" = yes ] ;; esac',
+        # sda is the stick; sdb is the disk the Pi runs from.
+        "lsblk": 'for last; do :; done\ncase "$2:$last" in PKNAME:/dev/sda1) echo sda ;; PKNAME:/dev/sdb*) echo sdb ;; '
+                 'LABEL:*) echo "$LABEL" ;; FSTYPE:*) echo vfat ;; esac',
+        "findmnt": 'case "$*" in "-no SOURCE /") echo /dev/sdb2 ;; *--fstab*) [ "$FSTAB" = yes ] ;; *) [ "$OPEN" = yes ] ;; esac',
+        "mountpoint": 'grep -qxF "$2" "$LOG.points" 2>/dev/null',
+        "mount": 'echo "mount $*" >> "$LOG"; [ "$FAIL" != yes ] || exit 32; echo "$4" >> "$LOG.points"',
+        "umount": 'echo "umount $*" >> "$LOG"',
+    }
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TMP)
+        self.bin, self.media, self.log = (os.path.join(self.dir, n) for n in ("bin", "media", "log"))
+        os.makedirs(self.bin)
+        for name, body in self.TOOLS.items():
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def run_helper(self, *args, **env):
+        import subprocess
+        base = {"PATH": self.bin + ":" + os.environ["PATH"], "MEDIA": self.media, "RUN": os.path.join(self.dir, "run"),
+                "LOG": self.log, "TARGET": "multi-user.target", "LABEL": "MY STICK"}
+        r = subprocess.run(["sh", USB_HELPER, *args], env={**base, **env}, capture_output=True, text=True)
+        calls = open(self.log).read().splitlines() if os.path.exists(self.log) else []
+        return r.returncode, calls
+
+    def test_a_stick_is_opened_and_closed_again(self):
+        place = os.path.join(self.media, "MY STICK")
+        opened = f"mount -o nosuid,nodev,noexec,noatime,utf8,flush,shortname=mixed /dev/sda1 {place}"
+        self.assertEqual(self.run_helper("add", "sda1"), (0, [opened]))
+        self.assertTrue(os.path.isdir(place))
+        self.assertEqual(self.run_helper("remove", "sda1"), (0, [opened, f"umount {place}"]))
+        self.assertEqual(os.listdir(self.media), [])
+
+    def test_the_desktop_the_system_drive_and_fstab_are_left_alone(self):
+        self.assertEqual(self.run_helper("add", "sda1", TARGET="graphical.target", DESKTOP="yes"), (0, []))
+        self.assertEqual(self.run_helper("add", "sdb1"), (0, []))
+        self.assertEqual(self.run_helper("add", "sda1", FSTAB="yes"), (0, []))
+        self.assertEqual(self.run_helper("add", "sda1", OPEN="yes"), (0, []))
+        self.assertEqual(self.run_helper("remove", "sda1"), (0, []))         # nothing of ours to close
+        # Lite can report graphical.target too; without a desktop installed the helper still has to act.
+        self.assertEqual(len(self.run_helper("add", "sda1", TARGET="graphical.target")[1]), 1)
+
+    def test_odd_names_stay_inside_the_media_folder(self):
+        for label, folder in (("../../etc", "etc"), ("", "USB drive"), ("...", "USB drive"), ("a/b;$(id)", "abid")):
+            self.setUp()
+            _, calls = self.run_helper("add", "sda1", LABEL=label)
+            self.assertTrue(calls[0].endswith(f" /dev/sda1 {self.media}/{folder}"), calls)
+        self.assertNotEqual(self.run_helper("add", "../sda1")[0], 0)
+        self.assertNotEqual(self.run_helper("add", "")[0], 0)
+
+    def test_two_sticks_with_one_name_and_a_stick_that_will_not_open(self):
+        self.run_helper("add", "sda1")
+        self.assertTrue(self.run_helper("add", "sdc1")[1][-1].endswith("/MY STICK (sdc1)"))
+        self.setUp()
+        code, _ = self.run_helper("add", "sda1", FAIL="yes")
+        self.assertEqual((code, os.listdir(self.media)), (1, []))            # no empty folder left behind
 
 
 class FakeDocker(http.server.BaseHTTPRequestHandler):

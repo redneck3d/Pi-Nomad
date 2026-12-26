@@ -3,6 +3,7 @@
 Registration is done in pure Python (no kiwix-manage needed) so the paths written
 into library.xml are exactly the ones the kiwix container sees: /data/zim/<file>.
 """
+import errno
 import hashlib
 import os
 import shutil
@@ -21,6 +22,9 @@ LIBRARY = os.path.join(ZIM_DIR, "library.xml")
 CATALOG = os.environ.get("KIWIX_CATALOG", "https://opds.library.kiwix.org/catalog/v2/entries")
 DOWNLOAD_DOMAIN = "download.kiwix.org"   # real links use lb.download.kiwix.org (a load balancer)
 MIN_FREE = 2 * 1024 ** 3     # always leave 2 GiB free
+GONE = {404, 410}            # the server has no such file: asking again will not help
+DRIVE_FULL = {errno.ENOSPC, errno.EDQUOT}
+DRIVE_BAD = {errno.EROFS, errno.EACCES, errno.EIO}     # cannot be written at all
 _lib_lock = threading.Lock()
 
 # Presets look up the newest version at click time, so no dated URLs live here.
@@ -336,6 +340,20 @@ def _resumed_note(attempt):
     return "Resumed after a dropped connection" if attempt else ""
 
 
+def _is_whole(part, have, error):
+    """After a 416 ("nothing past byte N"): is the .part file the whole download? If not, it is removed.
+
+    The server only says this when we already have at least the full size. That happens when the
+    power went off after the last byte but before the file was checked and renamed. The exact size
+    comes from the server ("Content-Range: bytes */70179585"); the catalog's size is rounded up.
+    """
+    size = (error.headers.get("Content-Range") or "").rpartition("/")[2]
+    if size.isdigit() and have > int(size):       # longer than the real file, so not a copy of it
+        os.remove(part)
+        return False
+    return True
+
+
 def _download(job, url, meta, retries=6):
     name = _safe_filename(url)
     dest = os.path.join(ZIM_DIR, name)
@@ -343,7 +361,8 @@ def _download(job, url, meta, retries=6):
     if os.path.exists(dest):
         raise ValueError(f"{name} is already installed")
     expect = int(meta.get("size") or 0)
-    if expect and shutil.disk_usage(ZIM_DIR).free < expect + MIN_FREE:
+    held = os.path.getsize(part) if os.path.exists(part) else 0      # already on the drive, so not needed again
+    if expect and shutil.disk_usage(ZIM_DIR).free + held < expect + MIN_FREE:
         raise OSError("Not enough free space for this download")
     attempt = 0
     while True:
@@ -373,10 +392,25 @@ def _download(job, url, meta, retries=6):
                 raise OSError("connection closed early")
             break
         except (urllib.error.URLError, OSError, TimeoutError) as e:
+            code = getattr(e, "code", None)       # set when the server did answer, with an error
+            if code == 416 and have:
+                if _is_whole(part, have, e):
+                    job.done = job.total = have
+                    break
+                continue                          # start again from nothing
+            if code in GONE:
+                raise ValueError("The download server no longer has this file. "
+                                 "Look the library up again to get the newest version.") from None
+            if e.errno in DRIVE_FULL:
+                raise OSError("The drive is full. Free some space and press Download again: "
+                              "it carries on from where it stopped.") from None
+            if e.errno in DRIVE_BAD:
+                raise OSError(f"The drive cannot be written to ({e.strerror}).") from None
             attempt += 1
             if attempt > retries or job.cancel.is_set():
                 raise
-            job.message = f"Connection lost, retrying ({attempt}/{retries})"
+            why = f"The download server had a problem ({code})" if code else "Connection lost"
+            job.message = f"{why}, retrying ({attempt}/{retries})"
             time.sleep(min(30, 2 ** attempt))   # off-grid links drop; resume from the .part file
     # A resumed download on a poor link is exactly where a file gets damaged, and a damaged
     # ZIM fails later in confusing ways. No published checksum (or no internet) = not checked.

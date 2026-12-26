@@ -4,6 +4,8 @@ No reader library is needed. An EPUB is a zip of XHTML chapters, so the server
 unpacks chapters on request and the browser renders them. PDFs open in the
 browser's own PDF viewer.
 """
+import contextlib
+import lzma
 import mimetypes
 import os
 import posixpath
@@ -11,6 +13,7 @@ import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 BOOKS_DIR = os.environ.get("BOOKS_DIR", "/data/books")
 BOOK_TYPES = (".epub", ".pdf")
@@ -51,6 +54,20 @@ def _walk():
 
 
 # ---------- EPUB internals ----------
+
+@contextlib.contextmanager
+def _epub(path):
+    """Open an EPUB's zip. However odd the file is inside, the caller only has to expect a ValueError."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            yield z
+    except NotImplementedError:                    # a kind of RuntimeError, so it has to come first
+        raise ValueError("this book is packed in a way this reader cannot open") from None
+    except RuntimeError:                           # what zipfile raises for an encrypted entry
+        raise ValueError("this book is locked with a password, so it cannot be opened here") from None
+    except (zipfile.BadZipFile, ET.ParseError, EOFError, zlib.error, lzma.LZMAError):
+        raise ValueError("this file is damaged or not a real EPUB") from None
+
 
 def _opf(z):
     """Return (opf_path, parsed_root) for an open EPUB zip."""
@@ -135,7 +152,7 @@ def _toc_titles(z, opf_path, root, items):
 
 def epub_info(rel):
     """Title, author and the reading order (spine) of an EPUB."""
-    with zipfile.ZipFile(resolve(rel)) as z:
+    with _epub(resolve(rel)) as z:
         opf_path, root = _opf(z)
         items = _manifest(opf_path, root)
         titles = _toc_titles(z, opf_path, root, items)
@@ -155,7 +172,7 @@ def epub_info(rel):
 def epub_member(rel, member):
     """Bytes and content type of one file inside an EPUB."""
     member = posixpath.normpath(urllib.parse.unquote(member))
-    with zipfile.ZipFile(resolve(rel)) as z:
+    with _epub(resolve(rel)) as z:
         if member not in z.namelist():       # exact match only, so no path tricks
             raise FileNotFoundError(member)
         if z.getinfo(member).file_size > MAX_MEMBER:   # a "zip bomb" must not eat the Pi's memory
@@ -186,13 +203,15 @@ def _meta(rel):
     meta = {"title": _title_from_name(rel), "author": "", "cover": False}
     if rel.lower().endswith(".epub"):
         try:
-            with zipfile.ZipFile(path) as z:
+            with _epub(path) as z:
                 opf_path, root = _opf(z)
                 meta["title"] = _dc(root, "title") or meta["title"]
                 meta["author"] = _dc(root, "creator")
                 meta["cover"] = bool(_cover_path(z, opf_path, root, _manifest(opf_path, root)))
-        except (zipfile.BadZipFile, KeyError, ValueError, ET.ParseError):
+        except (KeyError, ValueError):
             meta["broken"] = True
+        except OSError:                            # cannot be read right now: look again next time
+            return {**meta, "broken": True}
     _meta_cache[path] = (st.st_mtime, st.st_size, meta)
     return meta
 
@@ -207,9 +226,12 @@ def list_books():
     for rel in files:
         if not rel.lower().endswith(BOOK_TYPES):
             continue
-        m = _meta(rel)
+        try:
+            m, size = _meta(rel), os.path.getsize(os.path.join(BOOKS_DIR, rel))
+        except OSError:                            # just deleted, or a link to a file that is not there
+            continue
         out.append({"file": rel, "type": rel.rsplit(".", 1)[-1].lower(), "title": m["title"],
-                    "author": m["author"], "size": os.path.getsize(os.path.join(BOOKS_DIR, rel)),
+                    "author": m["author"], "size": size,
                     "cover": m["cover"] or _norm(rel) in images, "broken": m.get("broken", False)})
     out.sort(key=lambda b: b["title"].lower())
     return out
@@ -220,12 +242,12 @@ def cover(rel):
     path = resolve(rel)
     if rel.lower().endswith(".epub"):
         try:
-            with zipfile.ZipFile(path) as z:
+            with _epub(path) as z:
                 opf_path, root = _opf(z)
                 member = _cover_path(z, opf_path, root, _manifest(opf_path, root))
                 if member and member in z.namelist() and z.getinfo(member).file_size <= MAX_MEMBER:
                     return z.read(member), mimetypes.guess_type(member)[0] or "image/jpeg"
-        except (zipfile.BadZipFile, KeyError, ValueError, ET.ParseError):
+        except (KeyError, ValueError):
             pass
     key = _norm(rel)
     for f in _walk():

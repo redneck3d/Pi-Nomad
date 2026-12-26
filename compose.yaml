@@ -37,7 +37,8 @@ services:
       # Shut down / restart: the app writes a one-word request here and a helper that
       # install.sh puts on the Pi acts on it. The app gets no other control over the Pi.
       - /var/lib/pi-nomad/power:/power
-      # USB drives for the Backup page. The Pi's desktop mounts a plugged-in drive under /media;
+      # USB drives for the Backup page. The Pi's desktop (or, on Raspberry Pi OS Lite, the helper
+      # install.sh adds) mounts a plugged-in drive under /media;
       # "rslave" makes drives plugged in later show up inside the container too.
       - type: bind
         source: /media
@@ -50,9 +51,9 @@ services:
   # ---- Information Library (Wikipedia, medical, survival ZIMs) ----
   kiwix:
     <<: *defaults
-    # Pinned on purpose: libkiwix's unreleased main branch changes the library.xml format
-    # (to an Atom/OPDS feed), so a surprise ":latest" upgrade could break the Command Center's
-    # library writer. 3.8.2 uses libkiwix 14.2.1 (<library><book> format) and ships arm64.
+    # Pinned on purpose: Kiwix 4.0.0 (December 2026) no longer reads library.xml in this format
+    # (it wants an Atom/OPDS feed), so upgrading would empty the library until the Command
+    # Center's library writer is changed to match. 3.8.2 uses libkiwix 14.2.1 (<library><book> format) and ships arm64.
     image: ghcr.io/kiwix/kiwix-serve:3.8.2
     ports: ["8080:8080"]
     volumes:

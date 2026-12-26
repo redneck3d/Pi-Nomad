@@ -1,8 +1,9 @@
 """Backup: copy the things that cannot be downloaded again (notes, books) off the SD card.
 
 Two ways out:
-- to a USB drive plugged into the Pi. The Pi's desktop mounts it under /media, and that
-  folder is shared into this container (see compose.yaml), so new drives show up here.
+- to a USB drive plugged into the Pi. The Pi's desktop mounts it under /media (without a
+  desktop, tools/usb-mount.sh does), and that folder is shared into this container (see
+  compose.yaml), so new drives show up here.
 - as a zip of the notes, downloaded by whatever phone or PC is looking at the page.
 
 Libraries and maps are not copied: they are large and can be downloaded again. Every

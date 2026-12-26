@@ -62,10 +62,11 @@ def cancel(job_id):
 
 
 def snapshot(keep_finished=20):
+    """Every running and waiting job, in the order they run, then the newest finished ones."""
     with _lock:
-        jobs = sorted(_jobs.values(), key=lambda j: j.started, reverse=True)
-        # forget old finished jobs so the list doesn't grow forever
-        for j in jobs[keep_finished:]:
-            if j.state in ("done", "error", "cancelled"):
-                _jobs.pop(j.id, None)
-        return [j.public() for j in jobs[:keep_finished]]
+        jobs = sorted(_jobs.values(), key=lambda j: j.started)
+        live = [j for j in jobs if j.state in ("running", "queued")]      # never left out, however many
+        ended = [j for j in reversed(jobs) if j not in live]
+        for j in ended[keep_finished:]:           # forget old ones so the list doesn't grow forever
+            _jobs.pop(j.id, None)
+        return [j.public() for j in live + ended[:keep_finished]]
