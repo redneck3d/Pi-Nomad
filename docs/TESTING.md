@@ -25,7 +25,8 @@ Raspberry Pi OS 64-bit (Debian 13 "trixie") on both Pis. A Pi 4 with 4 GB or mor
 - **Comms tools:** every Morse character converts both ways; FRS/GMRS channels checked against the FCC table.
 - **Hotspot:** an iPhone joined and every app opened on `10.42.0.1`; the hotspot came back by itself after a restart (Pi 400).
 - **Moving to an SSD:** a Pi 5 moved from its SD card to an NVMe SSD with `tools/move-to-ssd.sh` and booted from it.
-- **Unit tests:** 85 backend tests. 73 have run on a Pi; the 12 added on 2026-12-26 have only run on a PC under Linux so far:
+- **Interrupted downloads:** a real library whose power "went off" after the last byte, and one missing its last 1 MB with little free space, were both picked up and installed (Pi 5, real Kiwix servers).
+- **Unit tests:** 85 backend tests, run on the Pi:
 
   ```bash
   cd command-center && python3 tests/test_backend.py
